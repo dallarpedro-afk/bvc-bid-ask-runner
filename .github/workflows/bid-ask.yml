@@ -1,9 +1,14 @@
-name: BVC Bid y Ask Runner
+# Archivo: .github/workflows/bid-ask.yml
+# Version: 2026-12-24 (v2.0.0)
+# Extrae precios, variacion % y Bid/Ask directo de bolsadecaracas.com cada ~5 min (3 pasadas por ciclo).
+
+name: Sync BVC Precios y Puntas (5 min)
 
 on:
   workflow_dispatch:
   schedule:
     # Cada 15 min, lunes a viernes, 9:00 AM a 1:45 PM VET (13:00-17:45 UTC)
+    # Cada ejecucion hace 3 pasadas (0, 5 y 10 min) -> actualizacion real cada ~5 min
     - cron: '*/15 13-17 * * 1-5'
 
 concurrency:
@@ -13,7 +18,7 @@ concurrency:
 jobs:
   sync-puntas:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - name: Cache de dependencias npm y Chromium
         id: cache-playwright
@@ -33,7 +38,7 @@ jobs:
           npm install playwright
           npx playwright install --with-deps chromium
 
-      - name: Leer Bid/Ask BVC y enviar a sync-puntas
+      - name: Leer Precios, Variacion y Bid/Ask BVC (3 pasadas c/5 min)
         env:
           CRON_SYNC_SECRET: ${{ secrets.CRON_SYNC_SECRET }}
           SYNC_PUNTAS_URL: https://cnhpnpbzfnjrhetbjrxr.supabase.co/functions/v1/sync-puntas
@@ -51,6 +56,12 @@ jobs:
             return isNaN(n) ? 0 : n;
           };
 
+          const parseVar = (txt) => {
+            const s = String(txt || '').replace(/[^\d,.\-]/g, '').replace(',', '.');
+            const n = parseFloat(s);
+            return isNaN(n) ? 0 : n;
+          };
+
           const parseIntShares = (txt) => {
             const digits = String(txt || '').replace(/[^\d]/g, '');
             return digits ? parseInt(digits, 10) : 0;
@@ -64,14 +75,14 @@ jobs:
             'RST.B','SVS','TDV.D','TPG','VMV.B','VNA.B'
           ];
 
-          (async () => {
-            const browser = await chromium.launch({ headless: true });
-            const context = await browser.newContext({
-              ignoreHTTPSErrors: true,
-              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-            });
+          async function runOnce(context, passNum) {
             const page = await context.newPage();
             const map = new Map();
+
+            const upsert = (tk, patch) => {
+              const prev = map.get(tk) || { ticker: tk };
+              map.set(tk, { ...prev, ...patch, ticker: tk });
+            };
 
             const scanUrl = async (url) => {
               await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -100,28 +111,69 @@ jobs:
                   : ((tbl.trs[0] || []).map(c => String(c || '').toLowerCase()));
                 const headerJoined = headerRow.join(' ');
                 const isBidAskTable = /compra/.test(headerJoined) && /venta/.test(headerJoined);
-                if (!isBidAskTable) continue;
 
-                for (const cols of tbl.trs) {
-                  if (!cols || cols.length < 4) continue;
-                  const tkCellIdx = cols.findIndex(c =>
-                    tickers.some(t => new RegExp(`^\\s*${t.replace('.', '\\.')}\\s*$`).test(String(c || '').toUpperCase()))
-                  );
-                  if (tkCellIdx < 0) continue;
-                  const tk = String(cols[tkCellIdx]).toUpperCase().trim();
+                if (isBidAskTable) {
+                  for (const cols of tbl.trs) {
+                    if (!cols || cols.length < 4) continue;
+                    const tkCellIdx = cols.findIndex(c =>
+                      tickers.some(t => new RegExp(`^\\s*${t.replace('.', '\\.')}\\s*$`).test(String(c || '').toUpperCase()))
+                    );
+                    if (tkCellIdx < 0) continue;
+                    const tk = String(cols[tkCellIdx]).toUpperCase().trim();
 
-                  const bidPrice = parseBs(cols[tkCellIdx + 1]);
-                  const bidVol = parseIntShares(cols[tkCellIdx + 2]);
-                  const askPrice = parseBs(cols[tkCellIdx + 3]);
-                  const askVol = parseIntShares(cols[tkCellIdx + 4]);
+                    const bidPrice = parseBs(cols[tkCellIdx + 1]);
+                    const bidVol = parseIntShares(cols[tkCellIdx + 2]);
+                    const askPrice = parseBs(cols[tkCellIdx + 3]);
+                    const askVol = parseIntShares(cols[tkCellIdx + 4]);
+                    if (bidPrice > 0 || askPrice > 0) {
+                      const patch = {};
+                      if (bidPrice > 0) patch.bid_price = Number(bidPrice.toFixed(2));
+                      if (bidVol > 0) patch.bid_vol = bidVol;
+                      if (askPrice > 0) patch.ask_price = Number(askPrice.toFixed(2));
+                      if (askVol > 0) patch.ask_vol = askVol;
+                      upsert(tk, patch);
+                    }
+                  }
+                } else {
+                  const idxPrice = headerRow.findIndex(h => /cierre|último|ultimo|precio/.test(h) && !/anterior/.test(h));
+                  const idxVarAbs = headerRow.findIndex(h => /var/.test(h) && !/%/.test(h));
+                  const idxVarPct = headerRow.findIndex(h => /%/.test(h));
 
-                  if (bidPrice > 0 || askPrice > 0) {
-                    const row = { ticker: tk };
-                    if (bidPrice > 0) row.bid_price = Number(bidPrice.toFixed(2));
-                    if (bidVol > 0) row.bid_vol = bidVol;
-                    if (askPrice > 0) row.ask_price = Number(askPrice.toFixed(2));
-                    if (askVol > 0) row.ask_vol = askVol;
-                    map.set(tk, { ...(map.get(tk) || {}), ...row });
+                  for (const cols of tbl.trs) {
+                    if (!cols || cols.length < 2) continue;
+                    const tkCellIdx = cols.findIndex(c =>
+                      tickers.some(t => new RegExp(`^\\s*${t.replace('.', '\\.')}\\s*$`).test(String(c || '').toUpperCase()))
+                    );
+                    if (tkCellIdx < 0) continue;
+                    const tk = String(cols[tkCellIdx]).toUpperCase().trim();
+
+                    let price = 0;
+                    let chg = null;
+
+                    if (idxPrice >= 0 && cols[idxPrice]) {
+                      price = parseBs(cols[idxPrice]);
+                      const varAbs = idxVarAbs >= 0 ? parseVar(cols[idxVarAbs]) : 0;
+                      if (idxVarPct >= 0 && cols[idxVarPct]) {
+                        chg = parseVar(cols[idxVarPct]);
+                      } else if (price > 0 && varAbs !== 0) {
+                        const prevPrice = price - varAbs;
+                        if (prevPrice > 0) chg = (varAbs / prevPrice) * 100;
+                      }
+                    } else {
+                      const numCells = cols.slice(tkCellIdx + 1).map(c => String(c || '').trim()).filter(c => /\d/.test(c));
+                      if (numCells.length >= 1) price = parseBs(numCells[0]);
+                    }
+
+                    if (price > 0) {
+                      const patch = {
+                        price_bs: Number(price.toFixed(2)),
+                        update_price: true
+                      };
+                      if (chg !== null && !isNaN(chg) && Math.abs(chg) <= 60) {
+                        patch.change_pct = Number(chg.toFixed(2));
+                      }
+                      upsert(tk, patch);
+                    }
                   }
                 }
               }
@@ -131,19 +183,19 @@ jobs:
               await scanUrl('https://www.bolsadecaracas.com/resumen-mercado/');
               await scanUrl('https://www.bolsadecaracas.com/');
             } catch (e) {
-              console.log('BVC scan error:', e.message);
+              console.log(`Pass ${passNum} BVC error:`, e.message);
             } finally {
               await page.close().catch(() => {});
-              await browser.close().catch(() => {});
             }
 
-            const rows = Array.from(map.values());
-            console.log(`Puntas detectadas: ${rows.length}`);
+            const rows = Array.from(map.values()).filter(r =>
+              (r.price_bs > 0) || (r.bid_price > 0) || (r.ask_price > 0)
+            );
+            const withPrice = rows.filter(r => r.price_bs > 0).length;
+            const withPuntas = rows.filter(r => r.bid_price > 0 || r.ask_price > 0).length;
+            console.log(`Pass ${passNum} -> total: ${rows.length} (precios: ${withPrice}, puntas: ${withPuntas})`);
 
-            if (rows.length === 0) {
-              console.log('Sin puntas nuevas para enviar.');
-              return;
-            }
+            if (rows.length === 0) return;
 
             const res = await fetch(process.env.SYNC_PUNTAS_URL, {
               method: 'POST',
@@ -155,7 +207,27 @@ jobs:
             });
 
             const text = await res.text();
-            console.log(`sync-puntas status: ${res.status}`, text);
+            console.log(`Pass ${passNum} sync-puntas status: ${res.status}`, text);
             if (!res.ok) process.exit(1);
+          }
+
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            const context = await browser.newContext({
+              ignoreHTTPSErrors: true,
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+            });
+
+            try {
+              const totalPasses = 3;
+              for (let i = 1; i <= totalPasses; i++) {
+                await runOnce(context, i);
+                if (i < totalPasses) {
+                  await new Promise(r => setTimeout(r, 300000)); // 5 minutos exactos
+                }
+              }
+            } finally {
+              await browser.close().catch(() => {});
+            }
           })();
           EOF
