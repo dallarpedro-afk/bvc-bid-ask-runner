@@ -1,6 +1,7 @@
 # Archivo: .github/workflows/bid-ask.yml
-# Version: 2026-12-24 (v2.0.0)
+# Version: 2026-12-24 (v2.0.1)
 # Extrae precios, variacion % y Bid/Ask directo de bolsadecaracas.com cada ~5 min (3 pasadas por ciclo).
+# Envia update_price: true en la raiz del payload para compatibilidad con sync-puntas v2.1.0.
 
 name: Sync BVC Precios y Puntas (5 min)
 
@@ -165,10 +166,7 @@ jobs:
                     }
 
                     if (price > 0) {
-                      const patch = {
-                        price_bs: Number(price.toFixed(2)),
-                        update_price: true
-                      };
+                      const patch = { price_bs: Number(price.toFixed(2)) };
                       if (chg !== null && !isNaN(chg) && Math.abs(chg) <= 60) {
                         patch.change_pct = Number(chg.toFixed(2));
                       }
@@ -203,7 +201,7 @@ jobs:
                 'Content-Type': 'application/json',
                 'x-cron-secret': process.env.CRON_SYNC_SECRET
               },
-              body: JSON.stringify({ rows })
+              body: JSON.stringify({ update_price: true, rows })
             });
 
             const text = await res.text();
